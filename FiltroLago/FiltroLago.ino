@@ -1,60 +1,37 @@
 #include <WiFi.h>
-#include <Wire.h>
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
 #include <EEPROM.h>
 #include <PubSubClient.h>
-#include <WebServer.h>
-
-#include <OneWire.h>
-#include <DallasTemperature.h>
-
-//
-// =====================================================
-// WIFI CONFIG
-// =====================================================
-#define USE_DEV_NETWORK 0
-
-static unsigned long lastAttempt = 0;
-
+#include <string.h>
+#include <time.h>
 
 static unsigned long debugTime = 0;
-
-// =====================================================
-// REDE
-// =====================================================
-#if USE_DEV_NETWORK
-const char* ssid = "Quintinha_Dos_Lirios_Sala";
-const char* password = "!fsnunes2020!";
-IPAddress localIP(192, 168, 0, 33);
-IPAddress gateway(192, 168, 0, 1);
-IPAddress subnet(255, 255, 255, 0);
-IPAddress dns(192, 168, 0, 1);
-const char* mqttServer = "192.168.0.7";
-#else
-const char* ssid = "QuintinhaDosLirios";
-const char* password = "Lirios!2025#";
-IPAddress localIP(192, 168, 1, 33);
-IPAddress gateway(192, 168, 1, 254);
-IPAddress subnet(255, 255, 255, 0);
-IPAddress dns(192, 168, 1, 254);
-const char* mqttServer = "quintinhadoslirios.ddns.net";
-#endif
 
 
 // =====================================================
 // PROTOTYPES
 // =====================================================
 void mqttCallback(char* topic, byte* payload, unsigned int length);
-void handleRoot();
-void handleWiFi();
+void setupWebServer();
+void loopWebServer();
+void setupWiFi();
+void loopWiFi();
+bool isWiFiConnected();
+int getWiFiRSSI();
+String getWiFiSSID();
+String getWiFiIP();
+void printWiFiStatus();
+void loopNtp();
 void updateRelays();
-void showDisplay();
+void loopLcd();
 void publishMQTT();
 int log(const __FlashStringHelper* flashStr, ...);
-int log(char *str, ...);
+int log(const char *str, ...);
 void loopTemperatureSensors();
 void setupTemperatureSensors();
+bool getNtpTime(struct tm& timeInfo);
+extern const char* mqttServer;
+extern float waterTempC;
+extern bool temperatureValid;
 
 
 // =====================================================
@@ -71,45 +48,6 @@ const int relays[] = { 25, 14, 27, 26 };
 #define RELAY_CLEAN 3
 #define RELAY_MOTOR 1
 #define RELAY_PUMP 0
-
-// =====================================================
-// Sensor de temperatura
-// =====================================================
-
-// Data wire is plugged into digital pin 14 on the Arduino
-#define ONE_WIRE_BUS 4
-
-// Setup a oneWire instance to communicate with any OneWire devices
-OneWire oneWire(ONE_WIRE_BUS);
-
-// Pass oneWire reference to DallasTemperature library
-DallasTemperature sensors(&oneWire);
-
-int temperatureDeviceCount = 0; // Numero de sensores encontrados
-
-float waterTempC = 20;
-bool temperatureValid = false;
-
-
-const unsigned long TEMPERATURE_INTERVAL = 60000;
-const unsigned long TEMPERATURE_CONVERSION_TIME = 400;
-
-unsigned long lastTemperatureRequest = 0;
-unsigned long temperatureConversionStarted = 0;
-
-bool temperatureConversionPending = false;
-bool temperatureFirstRequest = true;
-
-DeviceAddress temperatureAddress;
-
-bool temperatureSensorFound = false;
-
-uint8_t temperatureFailures = 0;
-
-unsigned long lastTemperatureRecovery = 0;
-
-const unsigned long TEMPERATURE_RECOVERY_INTERVAL = 10000;
-const uint8_t TEMPERATURE_FAILURE_LIMIT = 2;
 
 // =====================================================
 // Sensor de pressão
@@ -145,6 +83,70 @@ bool rawLevel = true;
 
 const unsigned long FULL_CLEAN_TIME = 45000;
 const unsigned long QUARTER_ROTATION_TIME = FULL_CLEAN_TIME / 4;
+
+// Intervalo diário em hora local, sincronizada pelo NTP.
+const char SCHEDULED_PAUSE_START_TIME[] = "22:00:00";
+const char SCHEDULED_PAUSE_END_TIME[] = "07:00:00";
+bool scheduledPauseEnabled = true;
+bool scheduledPauseActive = false;
+bool scheduledPauseConfigurationValid = false;
+uint32_t scheduledPauseStartSeconds = 0;
+uint32_t scheduledPauseEndSeconds = 0;
+
+bool parseTimeOfDay(const char* value, uint32_t& secondsSinceMidnight) {
+  if (value == nullptr || strlen(value) != 8 ||
+      value[2] != ':' || value[5] != ':')
+    return false;
+
+  for (int i = 0; i < 8; i++) {
+    if (i != 2 && i != 5 && (value[i] < '0' || value[i] > '9'))
+      return false;
+  }
+
+  const uint32_t hour = (value[0] - '0') * 10U + (value[1] - '0');
+  const uint32_t minute = (value[3] - '0') * 10U + (value[4] - '0');
+  const uint32_t second = (value[6] - '0') * 10U + (value[7] - '0');
+
+  if (hour > 23 || minute > 59 || second > 59)
+    return false;
+
+  secondsSinceMidnight = hour * 3600UL + minute * 60UL + second;
+  return true;
+}
+
+void setupScheduledPause() {
+  if (!scheduledPauseEnabled)
+    return;
+
+  scheduledPauseConfigurationValid =
+    parseTimeOfDay(SCHEDULED_PAUSE_START_TIME, scheduledPauseStartSeconds) &&
+    parseTimeOfDay(SCHEDULED_PAUSE_END_TIME, scheduledPauseEndSeconds) &&
+    scheduledPauseStartSeconds != scheduledPauseEndSeconds;
+
+  if (!scheduledPauseConfigurationValid)
+    log("Invalid scheduled pause times; schedule disabled");
+}
+
+bool isWithinScheduledPause() {
+  if (!scheduledPauseEnabled || !scheduledPauseConfigurationValid)
+    return false;
+
+  struct tm currentTime;
+  if (!getNtpTime(currentTime))
+    return false;
+
+  const uint32_t secondsSinceMidnight =
+    currentTime.tm_hour * 3600UL +
+    currentTime.tm_min * 60UL +
+    currentTime.tm_sec;
+
+  if (scheduledPauseStartSeconds < scheduledPauseEndSeconds)
+    return secondsSinceMidnight >= scheduledPauseStartSeconds &&
+           secondsSinceMidnight < scheduledPauseEndSeconds;
+
+  return secondsSinceMidnight >= scheduledPauseStartSeconds ||
+         secondsSinceMidnight < scheduledPauseEndSeconds;
+}
 
 // =====================================================
 // ESTADOS
@@ -195,8 +197,6 @@ unsigned long filterPauseUntil = 0;
 // =====================================================
 //unsigned long lastCycleChangeMs = 0;
 //unsigned long lastStateStartMs  = 0;
-unsigned long lastDisplay = 0;
-
 //bool cleanActive = false;
 
 // =====================================================
@@ -213,18 +213,6 @@ static unsigned long lastMQTTPublish = 0;
 const unsigned long MQTT_PUBLISH_INTERVAL = 10000;  // Tempo em milisegundos
 
 static unsigned long lastMQTTAttempt = 0;
-// =====================================================
-// WEB
-// =====================================================
-WebServer server(80);
-
-// =====================================================
-// DISPLAY
-// =====================================================
-#define SCREEN_WIDTH 128
-#define SCREEN_HEIGHT 64
-Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
-
 // =====================================================
 // MQTT CALLBACK
 // =====================================================
@@ -285,7 +273,7 @@ void publishMQTT() {
   );
 
   // wifi rssi
-  sprintf(buf, "%d", WiFi.RSSI());
+  sprintf(buf, "%d", getWiFiRSSI());
   mqttClient.publish("filtro/wifi_rssi", buf, true);
 
   // estado
@@ -343,215 +331,6 @@ void publishMQTT() {
     "filtro/level_high",
     digitalRead(LEVEL_SENSOR_PIN) == LOW ? "1" : "0",
     true);
-}
-
-// =====================================================
-// WEB
-// =====================================================
-void handleRoot() {
-  String html;
-
-  html += "<!DOCTYPE html>";
-  html += "<html>";
-  html += "<head>";
-
-  html += "<meta charset='utf-8'>";
-  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
-
-  html += "<title>Filtro Lago</title>";
-
-  html += "<style>";
-  html += "body{font-family:Arial;background:#111;color:#eee;padding:20px;}";
-  html += "h1{color:#4fc3f7;}";
-  html += ".card{background:#1e1e1e;padding:15px;margin-bottom:15px;border-radius:10px;}";
-  html += ".ok{color:#4caf50;}";
-  html += ".warn{color:#ff9800;}";
-  html += ".bad{color:#f44336;}";
-  html += "table{width:100%;border-collapse:collapse;}";
-  html += "td{padding:6px;border-bottom:1px solid #333;}";
-  html += "</style>";
-
-  html += "<meta http-equiv='refresh' content='5'>";
-
-  html += "</head>";
-  html += "<body>";
-
-  html += "<h1>Filtro Lago</h1>";
-
-  // =====================================================
-  // ESTADO
-  // =====================================================
-
-  html += "<div class='card'>";
-  html += "<h2>Estado</h2>";
-
-  html += "<table>";
-
-  html += "<tr><td>Estado</td><td>";
-
-  switch (state) {
-    case STATE_NORMAL:
-      html += "<span class='ok'>NORMAL</span>";
-      break;
-
-    case STATE_QUARTER_ROTATION:
-      html += "<span class='warn'>ROTATING</span>";
-      break;
-
-    case STATE_CLEAN:
-      html += "<span class='bad'>CLEANING</span>";
-      break;
-  }
-
-  html += "</td></tr>";
-
-  html += "<tr><td>Level Sensor</td><td>";
-  html += String(rawLevel);
-  html += "</td></tr>";
-
-  html += "<tr><td>Quarter Rotations</td><td>";
-  html += String(quarterRotations);
-  html += "</td></tr>";
-
-  html += "<tr><td>Sensor Nivel</td><td>";
-
-  if (digitalRead(LEVEL_SENSOR_PIN) == LOW)
-    html += "<span class='bad'>HIGH</span>";
-  else
-    html += "<span class='ok'>NORMAL</span>";
-
-  html += "</td></tr>";
-
-  html += "</table>";
-  html += "</div>";
-
-  // =====================================================
-  // TEMPOS
-  // =====================================================
-
-  html += "<div class='card'>";
-  html += "<h2>Tempos</h2>";
-
-  html += "<table>";
-
-  html += "<tr><td>Ultimo Intervalo</td><td>";
-  html += String(lastCleanDurationMs / 1000);
-  html += " s</td></tr>";
-
-  html += "<tr><td>Cooldown</td><td>";
-
-  unsigned long cooldownRemaining = 0;
-
-  if (millis() - lastCleanTriggerMs < CLEAN_COOLDOWN_TIME) {
-    cooldownRemaining =
-      (CLEAN_COOLDOWN_TIME - (millis() - lastCleanTriggerMs)) / 1000;
-  }
-
-  html += String(cooldownRemaining);
-  html += " s</td></tr>";
-
-  html += "<tr><td>Uptime</td><td>";
-  html += String(millis() / 1000);
-  html += " s</td></tr>";
-
-  html += "</table>";
-  html += "</div>";
-
-  // =====================================================
-  // WIFI
-  // =====================================================
-
-  html += "<div class='card'>";
-  html += "<h2>WiFi</h2>";
-
-  html += "<table>";
-
-  html += "<tr><td>SSID</td><td>";
-  html += WiFi.SSID();
-  html += "</td></tr>";
-
-  html += "<tr><td>IP</td><td>";
-  html += WiFi.localIP().toString();
-  html += "</td></tr>";
-
-  html += "<tr><td>RSSI</td><td>";
-  html += String(WiFi.RSSI());
-  html += " dBm</td></tr>";
-
-  html += "</table>";
-  html += "</div>";
-
-  // =====================================================
-  // ESP32
-  // =====================================================
-
-  html += "<div class='card'>";
-  html += "<h2>ESP32</h2>";
-
-  html += "<table>";
-
-  html += "<tr><td>Free Heap</td><td>";
-  html += String(ESP.getFreeHeap());
-  html += "</td></tr>";
-
-  html += "<tr><td>CPU Freq</td><td>";
-  html += String(ESP.getCpuFreqMHz());
-  html += " MHz</td></tr>";
-
-  html += "<tr><td>Flash Size</td><td>";
-  html += String(ESP.getFlashChipSize() / 1024 / 1024);
-  html += " MB</td></tr>";
-
-  html += "</table>";
-  html += "</div>";
-
-  // =====================================================
-  // RELAYS
-  // =====================================================
-
-  html += "<div class='card'>";
-  html += "<h2>Relays</h2>";
-
-  html += "<table>";
-
-  html += "<tr><td>Bomba</td><td>";
-  html += digitalRead(relays[RELAY_PUMP]) == LOW ? "ON" : "OFF";
-  html += "</td></tr>";
-
-  html += "<tr><td>Motor</td><td>";
-  html += digitalRead(relays[RELAY_MOTOR]) == LOW ? "ON" : "OFF";
-  html += "</td></tr>";
-
-  html += "<tr><td>Spray</td><td>";
-  html += digitalRead(relays[RELAY_CLEAN]) == LOW ? "ON" : "OFF";
-  html += "</td></tr>";
-
-  html += "</table>";
-  html += "</div>";
-
-  html += "</body>";
-  html += "</html>";
-
-  server.send(200, "text/html", html);
-}
-// =====================================================
-// WIFI (SAFE RECONNECT)
-// =====================================================
-void handleWiFi() {
-
-  if (WiFi.status() == WL_CONNECTED)
-    return;
-
-  if (millis() - lastAttempt < 10000)
-    return;
-
-  lastAttempt = millis();
-
-  Serial.println("[WiFi] reconnect...");
-
-  WiFi.disconnect(true);
-  delay(200);
-  WiFi.begin(ssid, password);
 }
 
 // =====================================================
@@ -625,29 +404,6 @@ void updateRelays() {
 }
 
 // =====================================================
-// DISPLAY
-// =====================================================
-void showDisplay() {
-
-
-  /*
-  display.clearDisplay();
-  display.setTextColor(SSD1306_WHITE);
-
-
-  display.setTextSize(3);
-  display.setCursor(10, 20);
-
-  //display.print(mode);
-  display.print(" ");
-  //display.print(remaining);
-  display.print(" s");  // espaço antes do s
-
-  display.display();
-  */
-}
-
-// =====================================================
 // SETUP
 // =====================================================
 void setup() {
@@ -657,8 +413,8 @@ void setup() {
 
   Serial.begin(115200);
 
-  Serial.print("\n\nStarting up FiltroLago firmware version ");
-  Serial.println(FIRMWARE_VERSION);
+  log("Starting up FiltroLago firmware version %f", FIRMWARE_VERSION);
+  setupScheduledPause();
 
   EEPROM.begin(512);
 
@@ -676,67 +432,17 @@ void setup() {
     digitalWrite(relays[i], HIGH);
   }
 
-  //display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
-
-  WiFi.config(localIP, dns, gateway, subnet);
-  WiFi.begin(ssid, password);
+  setupWiFi();
 
   mqttClient.setServer(mqttServer, mqttPort);
   mqttClient.setCallback(mqttCallback);
 
-  server.on("/", handleRoot);
-  server.begin();
+  setupWebServer();
 
   setupTemperatureSensors();
 
   //lastCycleChangeMs = millis();
   //lastStateStartMs = millis();
-}
-
-void printWiFiStatus() {
-
-  wl_status_t st = WiFi.status();
-
-  Serial.print("[WiFi] estado: ");
-
-  switch (st) {
-
-    case WL_IDLE_STATUS:
-      Serial.println("IDLE");
-      break;
-
-    case WL_NO_SSID_AVAIL:
-      Serial.println("SSID nao encontrado");
-      break;
-
-    case WL_SCAN_COMPLETED:
-      Serial.println("SCAN COMPLETO");
-      break;
-
-    case WL_CONNECTED:
-      Serial.println("CONECTADO");
-      Serial.print("[WiFi] IP: ");
-      Serial.println(WiFi.localIP());
-      Serial.print("[WiFi] RSSI: ");
-      Serial.println(WiFi.RSSI());
-      break;
-
-    case WL_CONNECT_FAILED:
-      Serial.println("FALHA DE LIGACAO");
-      break;
-
-    case WL_CONNECTION_LOST:
-      Serial.println("LIGACAO PERDIDA");
-      break;
-
-    case WL_DISCONNECTED:
-      Serial.println("DESCONECTADO");
-      break;
-
-    default:
-      Serial.println("DESCONHECIDO");
-      break;
-  }
 }
 
 // =====================================================
@@ -746,15 +452,27 @@ void loop() {
 
   unsigned long now = millis();
 
-  if (now - lastDisplay > 1000) {
-    lastDisplay = now;
-    showDisplay();
+  loopLcd();
+
+  loopWiFi();
+  loopNtp();
+
+  const bool wasScheduledPauseActive = scheduledPauseActive;
+  scheduledPauseActive = isWithinScheduledPause();
+
+  if (scheduledPauseActive != wasScheduledPauseActive) {
+    log(scheduledPauseActive
+          ? "Scheduled pause started"
+          : "Scheduled pause ended");
   }
 
-  handleWiFi();
+  if (scheduledPauseActive && state != STATE_PAUSED) {
+    state = STATE_PAUSED;
+    stateStartMs = now;
+  }
 
   // MQTT
-  if (WiFi.status() == WL_CONNECTED) {
+  if (isWiFiConnected()) {
 
     if (!mqttClient.connected()) {
       if (now - lastMQTTAttempt > 5000) {
@@ -770,7 +488,7 @@ void loop() {
     }
 
     mqttClient.loop();
-    server.handleClient();
+    loopWebServer();
   }
 
   // ================================================
@@ -787,8 +505,7 @@ void loop() {
 
         pressureHistory[pressureHistoryIndex] = readPressureAverage();
 
-        Serial.print("Pressao Agua: ");
-        Serial.println(pressureHistory[pressureHistoryIndex]);
+        log("Pressao Agua: %d", pressureHistory[pressureHistoryIndex]);
     }
 
   // =================================================
@@ -829,12 +546,10 @@ void loop() {
 
 /*
   if (now - debugTime > 1000) {
-    Serial.print("GPIO17 = ");
-    Serial.print(rawLevel);
-    Serial.print(",");
-    Serial.print(levelTriggered);
-    Serial.print(",");
-    Serial.println(millis() - ignoreSensorUntil);
+    log("GPIO17 = %d,%d,%l",
+        rawLevel ? 1 : 0,
+        levelTriggered ? 1 : 0,
+        (long)(millis() - ignoreSensorUntil));
     debugTime = now;
   } */
 
@@ -860,25 +575,26 @@ void loop() {
           if (pressureMeasurementsLow() )
           {
             state = STATE_PAUSED;
-            Serial.println("Filter Paused due to low water pressure Low");
+            log("Filter Paused due to low water pressure Low");
           } else {
-            Serial.println("New state STATE_CLEAN");
+            log("New state STATE_CLEAN");
           }
         } else {
           state = STATE_QUARTER_ROTATION;
           quarterRotations++;
           stateStartMs = now;
-          Serial.println("New state STATE_QUARTER_ROTATION");
+          log("New state STATE_QUARTER_ROTATION");
         }
       }
 
       break;
     case STATE_PAUSED:
 
-    if(! pressureMeasurementsLow()) {
+    if (!scheduledPauseActive && !pressureMeasurementsLow()) {
 
       state = STATE_CLEAN;
-      Serial.println("Pause ended, next cleaning...");
+      stateStartMs = now;
+      log("Pause ended, next cleaning...");
     }
 
     break;
@@ -890,7 +606,7 @@ void loop() {
         state = STATE_NORMAL;
         stateStartMs = millis();
         ignoreSensorUntil = millis() + SENSOR_IGNORE_TIME;
-        Serial.println("New state STATE_NORMAL");
+        log("New state STATE_NORMAL");
       }
 
       break;
@@ -902,7 +618,7 @@ void loop() {
       {
         state = STATE_NORMAL;
         stateStartMs = millis();
-        Serial.println("New state STATE_NORMAL");
+        log("New state STATE_NORMAL");
       }
 
       break;
@@ -974,235 +690,4 @@ int readPressureAverage()
     }
 
     return total / samples;
-}
-
-// ==============================================================
-// Sensor de temperatura
-// ==============================================================
-
-
-void setupTemperatureSensors()
-{
-    sensors.begin();
-
-    sensors.setWaitForConversion(false);
-
-    temperatureSensorFound =
-        sensors.getAddress(temperatureAddress, 0);
-
-    temperatureDeviceCount =
-        temperatureSensorFound ? 1 : 0;
-
-    if (temperatureSensorFound)
-    {
-        sensors.setResolution(temperatureAddress, 11);
-        Serial.println("[Dallas] Sensor encontrado.");
-    }
-    else
-    {
-        Serial.println("[Dallas] Sensor nao encontrado.");
-    }
-
-    temperatureValid = false;
-    temperatureFailures = 0;
-}
-
-
-bool recoverTemperatureSensor()
-{
-    Serial.println("[Dallas] A tentar recuperar OneWire...");
-
-    // Limpar pesquisa anterior
-    oneWire.reset_search();
-
-    // Reinicializar biblioteca e pesquisa
-    sensors.begin();
-
-    sensors.setWaitForConversion(false);
-
-    temperatureSensorFound =
-        sensors.getAddress(temperatureAddress, 0);
-
-    temperatureDeviceCount =
-        temperatureSensorFound ? 1 : 0;
-
-    if (temperatureSensorFound)
-    {
-        sensors.setResolution(temperatureAddress, 11);
-
-        temperatureFailures = 0;
-
-        Serial.println("[Dallas] Sensor recuperado.");
-
-        return true;
-    }
-
-    Serial.println("[Dallas] Sensor continua ausente.");
-
-    return false;
-}
-
-
-void loopTemperatureSensors()
-{
-    unsigned long now = millis();
-
-    // ==========================================
-    // Recuperação quando o sensor está ausente
-    // ==========================================
-
-    if (!temperatureSensorFound)
-    {
-        if (now - lastTemperatureRecovery >=
-            TEMPERATURE_RECOVERY_INTERVAL)
-        {
-            lastTemperatureRecovery = now;
-
-            recoverTemperatureSensor();
-        }
-
-        return;
-    }
-
-    // ==========================================
-    // Verificar conversão terminada
-    // ==========================================
-
-    if (temperatureConversionPending &&
-        now - temperatureConversionStarted >=
-        TEMPERATURE_CONVERSION_TIME)
-    {
-        float temp = sensors.getTempC(temperatureAddress);
-
-        temperatureConversionPending = false;
-
-        if (temp != DEVICE_DISCONNECTED_C &&
-            temp >= -55.0 &&
-            temp <= 125.0)
-        {
-            waterTempC = temp;
-            temperatureValid = true;
-
-            temperatureFailures = 0;
-
-            Serial.print("[Dallas] Temperatura: ");
-            Serial.print(waterTempC, 2);
-            Serial.println(" C");
-        }
-        else
-        {
-            temperatureValid = false;
-
-            temperatureFailures++;
-
-            Serial.print("[Dallas] Falha de leitura: ");
-            Serial.println(temperatureFailures);
-
-            if (temperatureFailures >=
-                TEMPERATURE_FAILURE_LIMIT)
-            {
-                temperatureSensorFound = false;
-                lastTemperatureRecovery = now;
-
-                Serial.println(
-                    "[Dallas] Sensor perdido. "
-                    "Iniciando recuperacao."
-                );
-            }
-        }
-    }
-
-    // ==========================================
-    // Iniciar nova conversão
-    // ==========================================
-
-    if (!temperatureConversionPending &&
-        temperatureSensorFound &&
-        (temperatureFirstRequest ||
-         now - lastTemperatureRequest >=
-         TEMPERATURE_INTERVAL))
-    {
-        lastTemperatureRequest = now;
-        temperatureFirstRequest = false;
-
-        sensors.requestTemperaturesByAddress(
-            temperatureAddress
-        );
-
-        temperatureConversionStarted = now;
-        temperatureConversionPending = true;
-    }
-}
-
-
-
-
-
-
-
-
-
-
-
-
-
-void _setupTemperatureSensors()
-{
-    sensors.begin();
-
-    temperatureDeviceCount = sensors.getDeviceCount();
-
-    Serial.print("Found ");
-    Serial.print(temperatureDeviceCount);
-    Serial.println(" temperature sensors.");
-
-    sensors.setResolution(12);
-    sensors.setWaitForConversion(false);
-
-    temperatureValid = false;
-}
-
-void _loopTemperatureSensors()
-{
-    unsigned long now = millis();
-
-    // Verificar se a conversão terminou
-    if (temperatureConversionPending &&
-        now - temperatureConversionStarted >= TEMPERATURE_CONVERSION_TIME)
-    {
-        float temp = sensors.getTempCByIndex(0);
-
-        temperatureConversionPending = false;
-
-        if (temp != DEVICE_DISCONNECTED_C &&
-            temp >= -55.0 && temp <= 125.0)
-        {
-            waterTempC = temp;
-            temperatureValid = true;
-
-            Serial.print("Water temperature: ");
-            Serial.print(waterTempC, 2);
-            Serial.println(" C");
-        }
-        else
-        {
-            temperatureValid = false;
-            Serial.println("Temperature sensor error!");
-        }
-    }
-
-    // Iniciar nova conversão
-    if (!temperatureConversionPending &&
-        temperatureDeviceCount > 0 &&
-        (temperatureFirstRequest ||
-         now - lastTemperatureRequest >= TEMPERATURE_INTERVAL))
-    {
-        lastTemperatureRequest = now;
-        temperatureFirstRequest = false;
-
-        sensors.requestTemperatures();
-
-        temperatureConversionStarted = now;
-        temperatureConversionPending = true;
-    }
 }
