@@ -1,11 +1,7 @@
 #include <WiFi.h>
-#include <EEPROM.h>
 #include <PubSubClient.h>
 #include <string.h>
 #include <time.h>
-
-static unsigned long debugTime = 0;
-
 
 // =====================================================
 // PROTOTYPES
@@ -13,6 +9,9 @@ static unsigned long debugTime = 0;
 void mqttCallback(char* topic, byte* payload, unsigned int length);
 void setupWebServer();
 void loopWebServer();
+void setupWorkflow();
+void updateScheduledPauseWorkflow(unsigned long now);
+void updateWorkflow(unsigned long now, bool levelTriggered);
 void setupWiFi();
 void loopWiFi();
 bool isWiFiConnected();
@@ -29,6 +28,24 @@ int log(const char *str, ...);
 void loopTemperatureSensors();
 void setupTemperatureSensors();
 bool getNtpTime(struct tm& timeInfo);
+bool isNtpTimeSynced();
+void setupNvm();
+bool saveScheduledPauseConfiguration(
+  const char* startTime,
+  const char* endTime,
+  bool enabled
+);
+enum FilterState {
+  STATE_NORMAL,
+  STATE_QUARTER_ROTATION,
+  STATE_CLEAN,
+  STATE_PAUSED
+};
+extern FilterState state;
+extern unsigned long lastCleanTriggerMs;
+extern unsigned long lastCleanDurationMs;
+extern const unsigned long CLEAN_COOLDOWN_TIME;
+extern uint8_t quarterRotations;
 extern const char* mqttServer;
 extern float waterTempC;
 extern bool temperatureValid;
@@ -72,23 +89,16 @@ uint8_t pressureHistoryIndex = 0;
 // =====================================================
 #define LEVEL_SENSOR_PIN 17
 
-const unsigned long SENSOR_IGNORE_TIME = 5000;
-unsigned long ignoreSensorUntil = 0;
-
 bool rawLevel = true;
 
 // =====================================================
 // TEMPOS
 // =====================================================
 
-const unsigned long FULL_CLEAN_TIME = 45000;
-const unsigned long QUARTER_ROTATION_TIME = FULL_CLEAN_TIME / 4;
-
 // Intervalo diário em hora local, sincronizada pelo NTP.
-const char SCHEDULED_PAUSE_START_TIME[] = "22:00:00";
-const char SCHEDULED_PAUSE_END_TIME[] = "07:00:00";
-bool scheduledPauseEnabled = true;
-bool scheduledPauseActive = false;
+char SCHEDULED_PAUSE_START_TIME[9] = "22:00:00";
+char SCHEDULED_PAUSE_END_TIME[9] = "22:00:00";
+bool scheduledPauseEnabled = false;
 bool scheduledPauseConfigurationValid = false;
 uint32_t scheduledPauseStartSeconds = 0;
 uint32_t scheduledPauseEndSeconds = 0;
@@ -114,10 +124,7 @@ bool parseTimeOfDay(const char* value, uint32_t& secondsSinceMidnight) {
   return true;
 }
 
-void setupScheduledPause() {
-  if (!scheduledPauseEnabled)
-    return;
-
+void refreshScheduledPauseConfiguration() {
   scheduledPauseConfigurationValid =
     parseTimeOfDay(SCHEDULED_PAUSE_START_TIME, scheduledPauseStartSeconds) &&
     parseTimeOfDay(SCHEDULED_PAUSE_END_TIME, scheduledPauseEndSeconds) &&
@@ -127,12 +134,16 @@ void setupScheduledPause() {
     log("Invalid scheduled pause times; schedule disabled");
 }
 
+void setupScheduledPause() {
+  refreshScheduledPauseConfiguration();
+}
+
 bool isWithinScheduledPause() {
   if (!scheduledPauseEnabled || !scheduledPauseConfigurationValid)
     return false;
 
   struct tm currentTime;
-  if (!getNtpTime(currentTime))
+  if (!isNtpTimeSynced() || !getNtpTime(currentTime))
     return false;
 
   const uint32_t secondsSinceMidnight =
@@ -148,56 +159,7 @@ bool isWithinScheduledPause() {
          secondsSinceMidnight < scheduledPauseEndSeconds;
 }
 
-// =====================================================
-// ESTADOS
-// =====================================================
-enum FilterState {
-  STATE_NORMAL,
-  STATE_QUARTER_ROTATION,
-  STATE_CLEAN,
-  STATE_PAUSED
-};
-
-FilterState state = STATE_NORMAL;
-
-unsigned long stateStartMs = 0;
-
-uint8_t quarterRotations = 0;
-
 static bool previousLevelHigh = false;
-
-const unsigned long CLEAN_COOLDOWN_TIME = 60000;  // 60 segundos
-unsigned long lastCleanTriggerMs = 0;
-unsigned long lastCleanDurationMs = 0;
-
-
-const unsigned long FILTER_PAUSE_TIME = 600000; // 10 min
-const unsigned long FAST_CLEAN_LIMIT = 180000; // 3 min
-
-
-#define CLEAN_HISTORY_LIMIT 3
-
-unsigned long cleanHistory[CLEAN_HISTORY_LIMIT] = { 0, 0, 0 };
-uint8_t cleanHistoryIndex = 0;
-
-unsigned long filterPauseUntil = 0;
-
-
-// =====================================================
-// EEPROM
-// =====================================================
-#define EEPROM_INTERVAL_ADDR 0
-#define EEPROM_DURATION_ADDR 10
-
-//int cleanIntervalSec = 300;
-//int cleanDurationSec  = 60;
-
-// =====================================================
-// STATE / TIMERS
-// =====================================================
-//unsigned long lastCycleChangeMs = 0;
-//unsigned long lastStateStartMs  = 0;
-//bool cleanActive = false;
 
 // =====================================================
 // MQTT
@@ -219,21 +181,54 @@ static unsigned long lastMQTTAttempt = 0;
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
   char buf[32];
-  if (length >= sizeof(buf)) length = sizeof(buf) - 1;
+  if (length >= sizeof(buf)) {
+    log("Rejected oversized MQTT configuration payload");
+    return;
+  }
+
+  for (unsigned int i = 0; i < length; i++) {
+    if (payload[i] == 0) {
+      log("Rejected MQTT configuration payload containing a null byte");
+      return;
+    }
+  }
 
   memcpy(buf, payload, length);
   buf[length] = 0;
 
-  int v = atoi(buf);
+  char startTime[sizeof(SCHEDULED_PAUSE_START_TIME)];
+  char endTime[sizeof(SCHEDULED_PAUSE_END_TIME)];
+  memcpy(startTime, SCHEDULED_PAUSE_START_TIME, sizeof(startTime));
+  memcpy(endTime, SCHEDULED_PAUSE_END_TIME, sizeof(endTime));
+  bool enabled = scheduledPauseEnabled;
 
-  /*
-    if(String(topic) == "filtro/newCleanInterval"){
-        if(v >= 10 && v <= 3600){
-            cleanIntervalSec = v;
-            EEPROM.put(EEPROM_INTERVAL_ADDR, cleanIntervalSec);
-            EEPROM.commit();
-        }
-    }*/
+  if (strcmp(topic, "filtro/schedule_pause_enabled") == 0) {
+    if (strcmp(buf, "1") == 0 || strcmp(buf, "true") == 0) {
+      enabled = true;
+    } else if (strcmp(buf, "0") == 0 || strcmp(buf, "false") == 0) {
+      enabled = false;
+    } else {
+      log("Rejected invalid schedule_pause_enabled value");
+      return;
+    }
+  } else if (strcmp(topic, "filtro/schedule_paused_start_time") == 0) {
+    if (strlen(buf) >= sizeof(startTime)) {
+      log("Rejected invalid schedule_paused_start_time value");
+      return;
+    }
+    memcpy(startTime, buf, strlen(buf) + 1);
+  } else if (strcmp(topic, "filtro/schedule_paused_end_time") == 0) {
+    if (strlen(buf) >= sizeof(endTime)) {
+      log("Rejected invalid schedule_paused_end_time value");
+      return;
+    }
+    memcpy(endTime, buf, strlen(buf) + 1);
+  } else {
+    return;
+  }
+
+  if (saveScheduledPauseConfiguration(startTime, endTime, enabled))
+    log("Scheduled pause configuration updated");
 }
 
 // =====================================================
@@ -334,76 +329,6 @@ void publishMQTT() {
 }
 
 // =====================================================
-// RELAYS
-// =====================================================
-void updateRelays() {
-  switch (state) {
-
-    // =================================================
-    // Em pausa
-    // =================================================
-
-    case STATE_PAUSED:
-
-    digitalWrite(relays[RELAY_PUMP], LOW);   // bomba OFF
-    digitalWrite(relays[RELAY_MOTOR], HIGH);  // motor OFF
-    digitalWrite(relays[RELAY_CLEAN], HIGH);  // spray OFF
-
-    break;
-
-    // =================================================
-    // NORMAL
-    // =================================================
-    case STATE_NORMAL:
-
-      // bomba ON
-      digitalWrite(relays[RELAY_PUMP], LOW);
-
-      // motor OFF
-      digitalWrite(relays[RELAY_MOTOR], HIGH);
-
-      // spray OFF
-      digitalWrite(relays[RELAY_CLEAN], HIGH);
-
-      break;
-
-
-    // =================================================
-    // ROTACAO 1/4
-    // =================================================
-    case STATE_QUARTER_ROTATION:
-
-
-      // bomba ON
-      digitalWrite(relays[RELAY_PUMP], LOW);
-
-      // motor ON
-      digitalWrite(relays[RELAY_MOTOR], LOW);
-
-      // spray OFF
-      digitalWrite(relays[RELAY_CLEAN], HIGH);
-
-      break;
-
-    // =================================================
-    // LIMPEZA TOTAL
-    // =================================================
-    case STATE_CLEAN:
-
-      // bomba OFF
-      digitalWrite(relays[RELAY_PUMP], LOW);
-
-      // motor ON
-      digitalWrite(relays[RELAY_MOTOR], LOW);
-
-      // spray ON
-      digitalWrite(relays[RELAY_CLEAN], LOW);
-
-      break;
-  }
-}
-
-// =====================================================
 // SETUP
 // =====================================================
 void setup() {
@@ -414,18 +339,11 @@ void setup() {
   Serial.begin(115200);
 
   log("Starting up FiltroLago firmware version %f", FIRMWARE_VERSION);
+
+  setupNvm();
   setupScheduledPause();
 
-  EEPROM.begin(512);
-
-  /*
-    EEPROM.get(EEPROM_INTERVAL_ADDR, cleanIntervalSec);
-    EEPROM.get(EEPROM_DURATION_ADDR, cleanDurationSec);
-
-    if(cleanIntervalSec < 10 || cleanIntervalSec > 3600) cleanIntervalSec = 300;
-    if(cleanDurationSec < 1 || cleanDurationSec > 600) cleanDurationSec = 60;
-*/
-  lastCleanTriggerMs = millis();
+  setupWorkflow();
 
   for (int i = 0; i < 4; i++) {
     pinMode(relays[i], OUTPUT);
@@ -457,19 +375,7 @@ void loop() {
   loopWiFi();
   loopNtp();
 
-  const bool wasScheduledPauseActive = scheduledPauseActive;
-  scheduledPauseActive = isWithinScheduledPause();
-
-  if (scheduledPauseActive != wasScheduledPauseActive) {
-    log(scheduledPauseActive
-          ? "Scheduled pause started"
-          : "Scheduled pause ended");
-  }
-
-  if (scheduledPauseActive && state != STATE_PAUSED) {
-    state = STATE_PAUSED;
-    stateStartMs = now;
-  }
+  updateScheduledPauseWorkflow(now);
 
   // MQTT
   if (isWiFiConnected()) {
@@ -481,6 +387,9 @@ void loop() {
 
           mqttClient.subscribe("filtro/newCleanInterval");
           mqttClient.subscribe("filtro/newCleanDuration");
+          mqttClient.subscribe("filtro/schedule_pause_enabled");
+          mqttClient.subscribe("filtro/schedule_paused_start_time");
+          mqttClient.subscribe("filtro/schedule_paused_end_time");
 
           mqttClient.publish("filtro/status", "online", true);
         }
@@ -540,95 +449,7 @@ void loop() {
 
   levelTriggered = rawLevel;
 
-  if (millis() < ignoreSensorUntil) {
-    levelTriggered = false;
-  }
-
-/*
-  if (now - debugTime > 1000) {
-    log("GPIO17 = %d,%d,%l",
-        rawLevel ? 1 : 0,
-        levelTriggered ? 1 : 0,
-        (long)(millis() - ignoreSensorUntil));
-    debugTime = now;
-  } */
-
-  switch (state) {
-    case STATE_NORMAL:
-
-
-      if (levelTriggered) {
-
-        if (quarterRotations >= 3) {
-          quarterRotations = 0;
-          state = STATE_CLEAN;
-          stateStartMs = now;
-          lastCleanDurationMs = now - lastCleanTriggerMs;
-          lastCleanTriggerMs = now;
-
-          cleanHistory[cleanHistoryIndex] = lastCleanDurationMs;
-          cleanHistoryIndex++;
-
-          if (cleanHistoryIndex >= 3)
-            cleanHistoryIndex = 0;
-
-          if (pressureMeasurementsLow() )
-          {
-            state = STATE_PAUSED;
-            log("Filter Paused due to low water pressure Low");
-          } else {
-            log("New state STATE_CLEAN");
-          }
-        } else {
-          state = STATE_QUARTER_ROTATION;
-          quarterRotations++;
-          stateStartMs = now;
-          log("New state STATE_QUARTER_ROTATION");
-        }
-      }
-
-      break;
-    case STATE_PAUSED:
-
-    if (!scheduledPauseActive && !pressureMeasurementsLow()) {
-
-      state = STATE_CLEAN;
-      stateStartMs = now;
-      log("Pause ended, next cleaning...");
-    }
-
-    break;
-
-    case STATE_QUARTER_ROTATION:
-
-      if (millis() - stateStartMs > QUARTER_ROTATION_TIME)  // -> tempo para rodar 1/4 de volta
-      {
-        state = STATE_NORMAL;
-        stateStartMs = millis();
-        ignoreSensorUntil = millis() + SENSOR_IGNORE_TIME;
-        log("New state STATE_NORMAL");
-      }
-
-      break;
-
-    case STATE_CLEAN:
-
-      // segurança
-      if (millis() - stateStartMs > FULL_CLEAN_TIME)  // Tempo necessario para limpar tudo
-      {
-        state = STATE_NORMAL;
-        stateStartMs = millis();
-        log("New state STATE_NORMAL");
-      }
-
-      break;
-  }
-
-  // =====================================================
-  // RELAYS
-  // =====================================================
-
-  updateRelays();
+  updateWorkflow(now, levelTriggered);
 
   // =====================================================
   // Temperatura
@@ -642,40 +463,6 @@ void loop() {
     lastMQTTPublish = millis();
     publishMQTT();
   }
-}
-
-// =====================================================
-// Verefica se as ultimas lavagens foram demasiado rápidas
-// =====================================================
-
-bool pressureMeasurementsLow() {
-
-  for (int i = 0; i < PREASSURE_HISTORY_LIMIT; i++) {
-    if (pressureHistory[i] < 0)
-      return false;
-
-    if (pressureHistory[i] > WATER_PREASSURE_LIMIT)
-      return false;
-  }
-
-  return true;
-}
-
-// =====================================================
-// Verefica se as ultimas lavagens foram demasiado rápidas
-// =====================================================
-
-bool lastThreeCleansTooFast() {
-
-  for (int i = 0; i < CLEAN_HISTORY_LIMIT; i++) {
-    if (cleanHistory[i] == 0)
-      return false;
-
-    if (cleanHistory[i] >= FAST_CLEAN_LIMIT)
-      return false;
-  }
-
-  return true;
 }
 
 int readPressureAverage()

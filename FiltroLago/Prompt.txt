@@ -1,0 +1,211 @@
+PROMPT AUTONOMO PARA REGENERAR O FIRMWARE FILTROLAGO
+
+Voce e um engenheiro de firmware embarcado especializado em Arduino, ESP32, controle de motores, sensores e conectividade IoT. Crie do zero o projeto completo de firmware descrito abaixo. Considere que nenhum codigo-fonte, arquivo de configuracao ou documentacao preexistente esta disponivel. Este texto e a especificacao funcional e tecnica completa; nao dependa de consultar fontes externas ou arquivos antigos para descobrir como o sistema deve funcionar.
+
+Entregue todos os arquivos necessarios para abrir, compilar e gravar o projeto em uma placa ESP32. Nao entregue apenas exemplos, trechos, pseudocodigo ou um plano. Se faltar uma informacao indispensavel sobre seguranca eletrica ou comportamento do equipamento, nao invente uma ligacao: deixe a configuracao explicitamente identificada e solicite confirmacao antes de aplica-la.
+
+## 1. Plataforma e organizacao
+
+- Microcontrolador: ESP32 Dev Module, alvo Arduino CLI `esp32:esp32:esp32`.
+- Firmware: sistema automatico para filtro de lago, com leitura de sensores, acionamento de bomba/motor/rele de limpeza e supervisao local/remota.
+- Organize o projeto em arquivos claros, por exemplo:
+  - `FiltroLago.ino`: entrada do programa, configuracao de hardware e ciclo principal.
+  - `Workflow.ino`: estados do filtro, temporizacao e controle dos reles.
+  - `WebServer.ino`: pagina de status somente para leitura.
+  - `NVM.ino`: leitura e gravacao de configuracao persistente.
+  - `Lcd.ino`: tela OLED.
+  - `Dallas.ino`: sensor de temperatura OneWire.
+  - `ntp.ino`: sincronizacao de hora e horario local.
+  - `wiFi.ino`: conexao e reconexao Wi-Fi.
+  - `Logging.ino` e `Utils.ino`: logs e utilitarios comuns.
+- Em Arduino, os arquivos `.ino` na pasta do sketch fazem parte da mesma compilacao. Mantenha prototipos, includes, visibilidade de simbolos e tipos consistentes entre arquivos.
+- Use nomes de arquivos, funcoes e variaveis claros. Comentarios e documentacao podem estar em portugues.
+
+## 2. Mapa de hardware
+
+Use estes pinos e polaridades; nao os altere sem autorizacao:
+
+| Funcao | GPIO / configuracao |
+|---|---|
+| Bomba | rele no GPIO 25 (indice 0 do array de reles) |
+| Motor de rotacao | rele no GPIO 14 (indice 1) |
+| Rele sem funcao especificada | GPIO 27 (indice 2); configure como desligado e nao lhe atribua funcao |
+| Limpeza/spray | rele no GPIO 26 (indice 3) |
+| Sensor de pressao analogico | GPIO 34 |
+| Sensor de nivel | GPIO 17, `INPUT_PULLUP`, ativo em LOW |
+| Sensor de temperatura DS18B20 | OneWire no GPIO 4 |
+| Display | OLED SSD1306, 128x64, I2C |
+| Serial | 115200 baud |
+
+Todos os reles sao ativos em LOW: `LOW` energiza o rele e `HIGH` desenergiza. Configure as saidas em estado seguro (HIGH) durante a inicializacao, antes de iniciar Wi-Fi, web server ou outras operacoes demoradas. Evite pulsos involuntarios nos reles durante o boot.
+
+## 3. Maquina de estados e sequencia do filtro
+
+Implemente uma maquina de estados nao bloqueante com `NORMAL`, `QUARTER_ROTATION`, `CLEAN` e `PAUSED`. Use `millis()` com subtracao entre tempos unsigned para que o controle continue correto quando o contador transbordar.
+
+Tempos:
+
+- Limpeza completa: 45.000 ms.
+- Rotacao parcial: um quarto do tempo de limpeza completa, isto e, 11.250 ms.
+- Ignorar novos acionamentos do sensor por 5.000 ms apos uma rotacao parcial.
+- Intervalo minimo entre quaisquer duas mudancas do rele da bomba: 60.000 ms.
+
+Comportamento:
+
+1. Estado inicial: `NORMAL`; contagem de rotacoes parciais inicia em zero.
+2. Em `NORMAL`, cada novo acionamento valido do sensor de nivel inicia uma `QUARTER_ROTATION` enquanto houver menos de tres rotacoes parciais acumuladas. Incrementar o contador ao iniciar cada rotacao.
+3. Ao terminar `QUARTER_ROTATION`, voltar a `NORMAL`, aplicar a janela de ignorar o sensor de 5 segundos e aguardar outro acionamento valido.
+4. Quando tres rotacoes parciais ja estiverem acumuladas, o proximo acionamento valido inicia `CLEAN`, zera a contagem de rotacoes e registra o instante de inicio.
+5. Ao completar 45 segundos em `CLEAN`, voltar a `NORMAL`.
+6. `PAUSED` e usado para pausa agendada ou pressao de agua baixa. Nessa condicao, solicitar o desligamento dos reles da bomba, motor e limpeza.
+7. Ao terminar uma pausa agendada, so retomar o ciclo quando nao houver pausa agendada ativa e as leituras de pressao forem validas e nao indicarem baixa pressao. Retomar iniciando `CLEAN`.
+8. A pausa agendada tem prioridade sobre o fluxo normal e deve ser avaliada continuamente, sem impedir a manutencao dos sensores, rede e logs.
+9. Garanta que um sensor mantido ativo nao gere acionamentos repetidos sem uma nova transicao; use filtragem/debounce de 3 segundos e documente claramente quando um acionamento e considerado valido.
+
+Saidas esperadas por estado:
+
+| Estado | Bomba (GPIO 25) | Motor (GPIO 14) | Limpeza (GPIO 26) |
+|---|---|---|---|
+| `NORMAL` | ligada | desligado | desligado |
+| `QUARTER_ROTATION` | ligada | ligado | desligado |
+| `CLEAN` | ligada | ligado | ligada |
+| `PAUSED` | desligada | desligado | desligado |
+
+Como os reles sao ativos em LOW, use LOW para “ligada” e HIGH para “desligada”. O estado solicitado pela maquina nao deve ser confundido com o estado fisico atual do rele: acompanhe ambos e mostre o estado fisico real no status.
+
+### Protecao contra ciclos rapidos da bomba
+
+- Nunca altere o rele da bomba se ainda nao decorreram 60 segundos desde sua ultima mudanca fisica.
+- A regra vale em ambos os sentidos: OFF para ON e ON para OFF.
+- Se chegar uma solicitacao antes do intervalo minimo, mantenha o rele no estado atual e tente novamente nos ciclos seguintes; nao perca a solicitacao final.
+- Nao crie excecao de desligamento imediato: uma solicitacao de OFF tambem pode ser adiada ate completar o intervalo de 60 segundos. Deixe esta limitacao explicita na documentacao e na telemetria/status, pois ela tambem se aplica a pausas por pressao baixa.
+- Inicialize o estado acompanhado de acordo com o nivel HIGH aplicado ao pino no boot. A protecao deve considerar a partida/reinicializacao para evitar ciclos curtos causados por reboot.
+- Coloque o intervalo em uma constante nomeada e facilite sua alteracao controlada, sem espalhar o valor pelo codigo.
+
+## 4. Sensores e pressao
+
+### Nivel
+
+- Leia GPIO 17 com `INPUT_PULLUP`; LOW significa sensor ativo.
+- Filtre ruido com debounce de 3 segundos e gere um evento por ativacao, exigindo que o sensor volte ao estado inativo antes de aceitar outro evento.
+- Respeite os 5 segundos de ignorar acionamento depois da rotacao parcial.
+- Publique tanto o estado bruto quanto o estado filtrado/evento de forma consistente, sem trocar seus significados.
+
+### Pressao de agua
+
+- Leia o sinal analogico pelo GPIO 34 a cada 15 segundos.
+- Cada amostra publicada deve ser uma media de 100 leituras ADC.
+- O limite de baixa pressao e 300 unidades de leitura ADC, inclusivo.
+- Mantenha um historico de tres amostras para decisao. Considere baixa pressao somente quando as tres amostras forem validas e cada uma estiver em ou abaixo do limite.
+- Uma amostra invalida/desconhecida nao pode ser apresentada como pressao baixa nem como pressao normal. Registre a falha e defina comportamento conservador, documentando como o sistema evita ligar ou manter a bomba em condicao de sensor sem leitura valida.
+- Quando as tres amostras validas indicarem baixa pressao, entrar em `PAUSED` a partir de qualquer estado ativo. Para liberar a pausa por pressao, exigir tres leituras validas consecutivas acima de 300; uma leitura invalida nao pode ser usada como prova de recuperacao.
+- Se a pausa agendada terminar enquanto a pressao ainda estiver baixa ou sem leituras suficientes para confirmar recuperacao, permanecer em `PAUSED`. Quando nao houver pausa agendada e a pressao estiver recuperada, retomar entrando em `CLEAN`.
+- Nao use atrasos longos bloqueantes para as 100 leituras; mantenha o loop responsivo para atender reles, rede, temperatura, NTP e watchdog.
+- Publique a ultima pressao valida e indique separadamente quando a leitura nao for valida.
+
+## 5. Temperatura
+
+- Use um DS18B20 no OneWire GPIO 4, resolucao de 11 bits.
+- Tente a primeira leitura assim que o sensor estiver pronto e depois atualize a cada 60 segundos.
+- Considere aproximadamente 400 ms para conversao, sem bloquear o loop principal.
+- Exponha valor e indicador de validade; nao apresente uma leitura antiga como se fosse atual quando uma nova leitura falhar.
+- Se nao encontrar o sensor ou houver duas falhas consecutivas, marque a temperatura como invalida e tente recuperar/redescobrir o sensor a cada 10 segundos.
+- Registre no log deteccao, falhas, recuperacao e temperatura valida.
+
+## 6. Pausa diaria, NTP e persistencia
+
+- Sincronize hora pela rede usando `pool.ntp.org` e `time.google.com`.
+- Use a zona `WET0WEST,M3.5.0/1,M10.5.0/2` para horario local e horario de verao.
+- Nao considere a hora valida antes de uma sincronizacao NTP confirmada. Sem hora valida, nao ative uma pausa agendada com base em horario incorreto; reporte que o horario ainda nao foi sincronizado.
+- A pausa agendada tem: habilitada/desabilitada, hora inicial e hora final no formato exato `HH:MM:SS`.
+- Validar todas as posicoes, limites (00:00:00 a 23:59:59) e diferenca entre inicio e fim. Inicio igual ao fim deve ser rejeitado como intervalo invalido.
+- Suportar intervalos no mesmo dia e intervalos que atravessam a meia-noite. O inicio e inclusivo e o fim exclusivo.
+- Valores iniciais: pausa desabilitada, inicio `22:00:00`, fim `22:00:00`. Como os horarios sao iguais, a configuracao deve ser considerada invalida/inativa ate receber horarios diferentes e validos.
+- Persistir a configuracao em EEPROM/NVM. O tamanho reservado historicamente e 512 bytes; layout compativel pode usar byte de habilitacao no endereco 20, inicio a partir do endereco 21 e fim a partir do endereco 30, reservando 9 bytes para cada horario (incluindo terminador).
+- Validar os dados lidos antes de usa-los. Em dados ausentes/corrompidos, usar os valores iniciais seguros e registrar o motivo.
+- Ao salvar, validar toda a nova configuracao antes de gravar. Confirmar a gravacao e nao atualizar a configuracao ativa se a persistencia falhar.
+- Nunca gravar strings sem terminador ou fora dos limites reservados.
+
+## 7. Wi-Fi, MQTT e segredos
+
+### Wi-Fi
+
+- Suportar configuracao de rede estacao com IP estatico, gateway, mascara e DNS configuraveis.
+- Permitir selecionar entre perfil de desenvolvimento e perfil de producao sem duplicar logica de conexao.
+- Tentar reconectar quando desconectado, com intervalo de pelo menos 10 segundos entre tentativas; nao reiniciar o ESP32 so por falta de rede.
+- Expor SSID, IP e RSSI quando disponiveis. Tratar corretamente o caso desconectado.
+
+### MQTT
+
+- Broker configuravel, porta padrao 1883, autenticacao opcional conforme configuracao local.
+- Client ID estavel e configuravel.
+- Tentar reconectar em intervalos de 5 segundos; processar `mqttClient.loop()` frequentemente e nao bloquear o workflow quando o broker estiver indisponivel.
+- Ao conectar, publicar `filtro/status = online` retido e assinar os topicos de configuracao listados abaixo.
+- Publicar os dados de telemetria a cada 10 segundos, com retencao para os estados/valores atuais.
+- Topicos de saida:
+  - `filtro/uptime_sec`: segundos desde o boot.
+  - `filtro/free_heap`: heap livre do ESP32.
+  - `filtro/waterTempC`: temperatura em Celsius quando valida.
+  - `filtro/waterTempValid`: `1` ou `0`.
+  - `filtro/wifi_rssi`: RSSI em dBm quando conectado.
+  - `filtro/state`: `NORMAL`, `ROTATING`, `CLEANING` ou `PAUSED`.
+  - `filtro/water_pressure`: ultima leitura valida.
+  - `filtro/last_clean_interval_sec`: intervalo medido entre inicios de limpezas.
+  - `filtro/levelSensor`: estado bruto do sensor de nivel, `1` ativo e `0` inativo.
+  - `filtro/level_high`: manter como alias compativel do estado ativo do sensor, `1` ou `0`.
+  - `filtro/quarters`: quantidade de rotacoes parciais acumuladas.
+- Topicos de configuracao recebidos:
+  - `filtro/schedule_pause_enabled`: aceitar somente `1`, `0`, `true` ou `false`.
+  - `filtro/schedule_paused_start_time`: horario `HH:MM:SS`.
+  - `filtro/schedule_paused_end_time`: horario `HH:MM:SS`.
+- Rejeitar payloads vazios, excessivamente longos, com bytes nulos inesperados ou valores invalidos; registrar a rejeicao sem corromper a configuracao atualmente ativa.
+- Nao inclua senha, SSID privado ou credenciais MQTT no codigo versionado, logs, resposta final ou exemplos. Crie um `secrets.example.h` apenas com placeholders e instrua o usuario a criar localmente `secrets.h`; adicione `secrets.h` ao `.gitignore`.
+- Nao transmita codigo ou segredos a servicos externos.
+
+## 8. Servidor web e display
+
+### Web
+
+- Servidor HTTP na porta 80, somente para leitura, acessivel na rede local.
+- Rota `/` com pagina HTML simples, responsiva, autoatualizada a cada 5 segundos.
+- Exibir estado do filtro, estado bruto/filtrado do sensor de nivel, rotacoes parciais, intervalo desde a ultima limpeza, tempo de cooldown informativo de 60 segundos, uptime, SSID/IP/RSSI, heap livre, frequencia da CPU, tamanho de flash e estado fisico ON/OFF dos reles.
+- Nao incluir credenciais na pagina. Nao oferecer controles remotos de reles sem especificacao e autorizacao explicitas.
+- Se Wi-Fi estiver indisponivel, o firmware e o controle local continuam funcionando.
+
+### OLED
+
+- Usar display SSD1306 I2C 128x64.
+- Mostrar uma tela simples com estado do filtro, bomba/reles, pressao e temperatura/validade, atualizada no maximo uma vez por segundo.
+- Se o display nao inicializar, registrar a falha e continuar o funcionamento do filtro sem reiniciar.
+
+## 9. Logs, seguranca e qualidade
+
+- Inicializar Serial a 115200 baud e emitir logs curtos para transicoes de estado, leituras importantes, falhas, reconexoes, sincronizacao NTP e atualizacao da configuracao.
+- Nunca imprimir segredos, payloads contendo credenciais ou valores sensiveis.
+- Usar buffers dimensionados, terminacao correta de strings, formatadores compativeis com os tipos e validacao de entrada.
+- Evitar `delay()` em operacao normal; preferir temporizadores baseados em `millis()`.
+- Manter o controle de reles independente de Wi-Fi, MQTT, HTTP, NTP e display.
+- Em falhas de comunicacao, EEPROM ou sensores, reportar explicitamente e manter comportamento previsivel. Nao mascarar falhas com valores validos inventados.
+- Documentar claramente os riscos e a escolha deliberada de que a protecao de 60 segundos tambem pode atrasar o desligamento da bomba.
+
+## 10. Arquivos e documentacao a entregar
+
+Crie o sketch completo, os arquivos de configuracao necessarios, um modelo de segredos sem valores reais, `.gitignore` para segredos e artefatos temporarios, e um `README.md` curto contendo:
+
+- placa e configuracao de compilacao;
+- tabela de pinos e polaridade dos reles;
+- bibliotecas Arduino necessarias e como instala-las;
+- configuracao local de Wi-Fi/MQTT sem credenciais reais;
+- funcionamento dos estados e temporizacoes;
+- limitacao da protecao de ciclos da bomba;
+- instrucoes de compilacao, gravacao e verificacao.
+
+Nao crie arquivos de saida contendo credenciais reais. Nao altere arquivos fora da pasta do projeto.
+
+## 11. Validacao e resposta final
+
+1. Gere todos os arquivos completos, sem marcadores `TODO` para funcionalidades obrigatorias.
+2. Compile para `esp32:esp32:esp32`. Instale dependencias somente se o ambiente permitir e forem necessarias.
+3. Verifique especialmente: transicoes e duracoes dos estados, contagem de rotacoes, debounce, intervalo minimo de 60 segundos nos dois sentidos da bomba, overflow de `millis()`, pausa agendada atravessando meia-noite, entradas MQTT malformadas, dados invalidos de NVM e ausencia/falha do sensor de temperatura.
+4. Se compilacao ou testes nao forem possiveis, informe exatamente a limitacao; nunca alegue sucesso sem executar a verificacao.
+5. Na resposta final, resuma os arquivos criados, funcionalidades implementadas, decisoes/assumcoes relevantes e resultados reais de compilacao e testes.

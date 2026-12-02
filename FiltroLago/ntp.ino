@@ -62,5 +62,12 @@ void loopNtp() {
 }
 
 bool getNtpTime(struct tm& timeInfo) {
+  if (!ntpSyncReported)
+    return false;
+
   return getLocalTime(&timeInfo, 0);
+}
+
+bool isNtpTimeSynced() {
+  return ntpSyncReported;
 }
