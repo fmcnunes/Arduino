@@ -121,7 +121,7 @@ Como os reles sao ativos em LOW, use LOW para “ligada” e HIGH para “deslig
 - Validar todas as posicoes, limites (00:00:00 a 23:59:59) e diferenca entre inicio e fim. Inicio igual ao fim deve ser rejeitado como intervalo invalido.
 - Suportar intervalos no mesmo dia e intervalos que atravessam a meia-noite. O inicio e inclusivo e o fim exclusivo.
 - Valores iniciais: pausa desabilitada, inicio `22:00:00`, fim `22:00:00`. Como os horarios sao iguais, a configuracao deve ser considerada invalida/inativa ate receber horarios diferentes e validos.
-- Persistir a configuracao em EEPROM/NVM. O tamanho reservado historicamente e 512 bytes; layout compativel pode usar byte de habilitacao no endereco 20, inicio a partir do endereco 21 e fim a partir do endereco 30, reservando 9 bytes para cada horario (incluindo terminador).
+- Persistir a configuracao em EEPROM/NVM. O tamanho reservado historicamente e 512 bytes; guardar `SCHEDULED_VERSION` no endereco 19, o byte de habilitacao no endereco 20, inicio a partir do endereco 21 e fim a partir do endereco 30, reservando 9 bytes para cada horario (incluindo terminador). Se a versao persistida diferir da versao definida no firmware, gravar na EEPROM os valores padrao definidos no firmware e a versao atual.
 - Validar os dados lidos antes de usa-los. Em dados ausentes/corrompidos, usar os valores iniciais seguros e registrar o motivo.
 - Ao salvar, validar toda a nova configuracao antes de gravar. Confirmar a gravacao e nao atualizar a configuracao ativa se a persistencia falhar.
 - Nunca gravar strings sem terminador ou fora dos limites reservados.

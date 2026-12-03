@@ -7,6 +7,58 @@
 
 #define FLASHLOGBUFFER 300
 
+static bool mqttlog(const char* format, va_list args) {
+  const size_t messageBufferSize = 192;
+  char message[messageBufferSize];
+  const int prefixLength = snprintf(
+    message,
+    sizeof(message),
+    "%s\t",
+    getDateTime()
+  );
+
+  if (prefixLength < 0 ||
+      static_cast<size_t>(prefixLength) >= sizeof(message))
+    return false;
+
+  const size_t remainingSize = sizeof(message) - prefixLength;
+  const int formattedLength = vsnprintf(
+    message + prefixLength,
+    remainingSize,
+    format,
+    args
+  );
+
+  if (formattedLength < 0 ||
+      static_cast<size_t>(formattedLength) >= remainingSize)
+    return false;
+
+  return logMQTT(message);
+}
+
+bool mqttlog(const __FlashStringHelper* flashFormat, ...) {
+  char format[FLASHLOGBUFFER];
+  Fcopy(format, sizeof(format), flashFormat);
+  format[sizeof(format) - 1] = '\0';
+
+  va_list args;
+  va_start(args, flashFormat);
+  const bool published = mqttlog(format, args);
+  va_end(args);
+  return published;
+}
+
+bool mqttlog(const char* format, ...) {
+  if (format == nullptr)
+    return false;
+
+  va_list args;
+  va_start(args, format);
+  const bool published = mqttlog(format, args);
+  va_end(args);
+  return published;
+}
+
 int log(const __FlashStringHelper* flashStr, ...)
 {
   
@@ -46,7 +98,7 @@ int log(const __FlashStringHelper* flashStr, ...)
                   break;
         case 'c': Serial.print((char)va_arg(argv, int));
                   break;
-        case 's': Serial.print(va_arg(argv, char *));
+        case 's': Serial.print(va_arg(argv, const char *));
                   break;
         default:  ;
       };
@@ -110,7 +162,7 @@ int log(const char *str, ...)
                   break;
         case 'c': Serial.print((char)va_arg(argv, int));
                   break;
-        case 's': Serial.print(va_arg(argv, char *));
+        case 's': Serial.print(va_arg(argv, const char *));
                   break;
         default:  ;
       };
@@ -138,4 +190,3 @@ int log(const char *str, ...)
 
 #undef ARDBUFFER
 #endif
-

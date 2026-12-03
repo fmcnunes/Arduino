@@ -25,10 +25,14 @@ void loopLcd();
 void publishMQTT();
 int log(const __FlashStringHelper* flashStr, ...);
 int log(const char *str, ...);
+bool logMQTT(const char* message);
+bool mqttlog(const __FlashStringHelper* flashFormat, ...);
+bool mqttlog(const char* format, ...);
 void loopTemperatureSensors();
 void setupTemperatureSensors();
 bool getNtpTime(struct tm& timeInfo);
 bool isNtpTimeSynced();
+bool getScheduledPauseStatus(bool& pauseActive);
 void setupNvm();
 bool saveScheduledPauseConfiguration(
   const char* startTime,
@@ -94,11 +98,12 @@ bool rawLevel = true;
 // =====================================================
 // TEMPOS
 // =====================================================
-
+const int SCHEDULED_PAUSE_TIME_LENGTH = 9;
 // Intervalo diário em hora local, sincronizada pelo NTP.
-char SCHEDULED_PAUSE_START_TIME[9] = "22:00:00";
-char SCHEDULED_PAUSE_END_TIME[9] = "22:00:00";
-bool scheduledPauseEnabled = false;
+const uint8_t SCHEDULED_VERSION = 1;
+char SCHEDULED_PAUSE_START_TIME[SCHEDULED_PAUSE_TIME_LENGTH] = "23:35:00";
+char SCHEDULED_PAUSE_END_TIME[SCHEDULED_PAUSE_TIME_LENGTH] = "06:00:00";
+bool scheduledPauseEnabled = true;
 bool scheduledPauseConfigurationValid = false;
 uint32_t scheduledPauseStartSeconds = 0;
 uint32_t scheduledPauseEndSeconds = 0;
@@ -138,9 +143,11 @@ void setupScheduledPause() {
   refreshScheduledPauseConfiguration();
 }
 
-bool isWithinScheduledPause() {
-  if (!scheduledPauseEnabled || !scheduledPauseConfigurationValid)
-    return false;
+bool getScheduledPauseStatus(bool& pauseActive) {
+  if (!scheduledPauseEnabled || !scheduledPauseConfigurationValid) {
+    pauseActive = false;
+    return true;
+  }
 
   struct tm currentTime;
   if (!isNtpTimeSynced() || !getNtpTime(currentTime))
@@ -151,12 +158,15 @@ bool isWithinScheduledPause() {
     currentTime.tm_min * 60UL +
     currentTime.tm_sec;
 
-  if (scheduledPauseStartSeconds < scheduledPauseEndSeconds)
-    return secondsSinceMidnight >= scheduledPauseStartSeconds &&
-           secondsSinceMidnight < scheduledPauseEndSeconds;
+  if (scheduledPauseStartSeconds < scheduledPauseEndSeconds) {
+    pauseActive = secondsSinceMidnight >= scheduledPauseStartSeconds &&
+                  secondsSinceMidnight < scheduledPauseEndSeconds;
+  } else {
+    pauseActive = secondsSinceMidnight >= scheduledPauseStartSeconds ||
+                  secondsSinceMidnight < scheduledPauseEndSeconds;
+  }
 
-  return secondsSinceMidnight >= scheduledPauseStartSeconds ||
-         secondsSinceMidnight < scheduledPauseEndSeconds;
+  return true;
 }
 
 static bool previousLevelHigh = false;
@@ -166,6 +176,25 @@ static bool previousLevelHigh = false;
 // =====================================================
 WiFiClient wifiClient;
 PubSubClient mqttClient(wifiClient);
+
+bool logMQTT(const char* message) {
+  if (message == nullptr)
+  {
+    log("logMQTT: message is null");
+    log(message);
+    return false;
+  }
+
+  if (!mqttClient.connected())
+  {
+    log("logMQTT: not connected");
+    log(message);
+    return false;
+   }
+
+  log("logMQTT: %s", message);
+  return mqttClient.publish("filtro/log", message, false);
+}
 
 const char* mqttUser = "termosifao";
 const char* mqttPass = "Kusku2026";
